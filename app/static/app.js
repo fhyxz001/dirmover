@@ -14,9 +14,9 @@ const PRESETS = [
 ];
 
 const CONFLICT_HINTS = {
-  skip: "目标目录已有同名内容时跳过，原内容保留在源目录，并记录警告。",
-  overwrite: "目标目录已有同名内容时先删除再移动，操作不可恢复，请谨慎使用。",
-  rename: "目标目录已有同名内容时自动改名，如 a.txt → a_1.txt。",
+  skip: "同名文件夹会自动递归合并；目标已有同名文件时跳过，原文件保留在源目录，并记录警告。",
+  overwrite: "同名文件夹会自动递归合并；目标已有同名文件时直接覆盖，操作不可恢复，请谨慎使用。",
+  rename: "同名文件夹会自动递归合并；目标已有同名文件时自动改名，如 a.txt → a_1.txt。",
 };
 
 const state = {
@@ -355,6 +355,13 @@ async function submitForm(event) {
 
 /* ---------------- 执行记录 ---------------- */
 
+function itemActionText(item) {
+  if (item.action === "rename") return `（重命名为 ${escapeHtml(item.target_name)}）`;
+  if (item.action === "overwrite") return `（覆盖 ${escapeHtml(item.target_name)}）`;
+  if (item.action === "skip") return "（已跳过）";
+  return "";
+}
+
 function runHtml(run) {
   const status = run.dry_run
     ? '<span class="badge warn">试运行</span>'
@@ -377,7 +384,7 @@ function runHtml(run) {
     : "";
   const items = run.dry_run && (run.items || []).length
     ? `<details><summary>将移动的条目 ${run.items.length}${run.items_truncated ? "+" : ""}</summary><ul>${run.items
-        .map((item) => `<li>${escapeHtml(item.type)} <code>${escapeHtml(item.name)}</code>${item.action !== "move" ? `（${item.action === "rename" ? "重命名为 " : "覆盖 "}${escapeHtml(item.target_name)}）` : ""}</li>`)
+        .map((item) => `<li>${escapeHtml(item.type)} <code>${escapeHtml(item.name)}</code>${itemActionText(item)}</li>`)
         .join("")}</ul></details>`
     : "";
   const error = run.error ? `<div class="err">${escapeHtml(run.error)}</div>` : "";

@@ -1,15 +1,19 @@
-"""迁移核心：把源目录下一级的全部内容移动到目标目录。
+"""迁移核心：把源目录的内容移动到目标目录，同名子目录自动递归合并。
 
-语义等价于 Linux 上的：
-    find "$SOURCE" -mindepth 1 -maxdepth 1 -exec mv -t "$TARGET" -- {} +
-隐藏文件（.xxx）同样会被处理，子目录内部层级原样保留。
+语义说明：
+- 目标不存在同名目录时，直接把源条目/子目录移动过去；
+- 目标已存在同名目录时，递归进入合并内部文件与子目录，源侧合并后留下的空子目录不清理；
+- 隐藏文件（.xxx）同样会被处理，软链接按文件处理（只移动链接本身，不跟随）；
+- 冲突策略（skip / overwrite / rename）作用于同名文件或文件与目录类型冲突。
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger("dirmover.migrator")
@@ -66,16 +70,25 @@ def validate_paths(source: str, target: str) -> tuple[Path, Path]:
     return src, tgt
 
 
-def _unique_name(target_dir: Path, name: str) -> Path:
-    """生成不冲突的新名字：a.txt -> a_1.txt，.env -> .env_1。"""
+def _rel_label(prefix: str, name: str) -> str:
+    return f"{prefix}/{name}" if prefix else name
+
+
+def _unique_name(
+    target_dir: Path,
+    name: str,
+    is_dir: bool = False,
+    planned: dict[Path, bool] | None = None,
+) -> Path:
+    """生成不冲突的新名字：a.txt -> a_1.txt，.env -> .env_1，目录直接追加 _1。"""
     base, suffix = name, ""
     dot = name.rfind(".")
-    if dot > 0:  # 隐藏文件（.env）不拆后缀
+    if not is_dir and dot > 0:  # 隐藏文件（.env）和目录不拆后缀
         base, suffix = name[:dot], name[dot:]
     index = 1
     while True:
         candidate = target_dir / f"{base}_{index}{suffix}"
-        if not os.path.lexists(candidate):
+        if not os.path.lexists(candidate) and (planned is None or candidate not in planned):
             return candidate
         index += 1
 
@@ -91,11 +104,52 @@ def _count_entry(path: Path, is_dir: bool) -> tuple[int, int]:
     return files, dirs
 
 
-def _remove(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink(missing_ok=True)
+def _is_cross_device(exc: OSError) -> bool:
+    return exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17
+
+
+def _move_file_overwrite(src_path: Path, dest: Path) -> None:
+    """用源文件/软链接覆盖目标非目录项，优先原子替换以防失败时损坏目标文件。"""
+    try:
+        os.replace(src_path, dest)
+        return
+    except OSError as exc:
+        if not _is_cross_device(exc):
+            if os.name == "nt" and exc.errno == errno.EACCES:
+                dest.unlink(missing_ok=True)
+                shutil.move(str(src_path), str(dest))
+                return
+            raise
+
+    # 跨文件系统：先在目标同目录创建临时项再原子替换，避免复制中断导致目标丢失
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if src_path.is_symlink():
+            tmp_path.unlink(missing_ok=True)
+            os.symlink(os.readlink(src_path), tmp_path)
+        else:
+            shutil.copy2(str(src_path), str(tmp_path))
+        os.replace(tmp_path, dest)
+        src_path.unlink()
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _execute_move(src_path: Path, dest: Path, is_dir: bool, overwrite: bool) -> None:
+    """执行单条移动（或覆盖）。"""
+    if not overwrite:
+        # shutil.move 支持跨磁盘/分区（内部先复制再删除），目录层级原样保留
+        shutil.move(str(src_path), str(dest))
+        return
+    if is_dir:
+        # 仅当目标是非目录项（文件或软链接）时才会走到目录覆盖；绝不整棵删除已有目录
+        dest.unlink(missing_ok=True)
+        shutil.move(str(src_path), str(dest))
+        return
+    _move_file_overwrite(src_path, dest)
 
 
 def _add_item(items: list[dict], name: str, is_dir: bool, action: str, target_name: str, limit: int) -> None:
@@ -131,7 +185,7 @@ def migrate(
         "dry_run": dry_run,
         "source": str(src),
         "target": str(tgt),
-        "moved_entries": 0,  # 顶层条目数（文件 + 目录）
+        "moved_entries": 0,  # 实际移动的条目数（文件 + 新增目录）
         "files": 0,  # 递归文件数
         "dirs": 0,  # 递归目录数
         "skipped": 0,
@@ -141,58 +195,101 @@ def migrate(
         "warnings": [],
     }
     items: list[dict] = []
-    processed = 0
+    total_items = 0
+    # 试运行期间记录已规划的目标路径，确保同批次多次 rename 预览与实际一致
+    planned_dests: dict[Path, bool] = {}
 
-    with os.scandir(src) as it:
-        entries = sorted(it, key=lambda e: e.name)
-
-    for entry in entries:
-        name = entry.name
-        src_path = Path(entry.path)
-        is_dir = entry.is_dir(follow_symlinks=False)  # 软链接按“文件”处理，只移链接本身
-        dest = tgt / name
-        action = "move"
-        target_name = name
-        processed += 1
-
-        if os.path.lexists(dest):
-            if conflict == "skip":
-                stats["skipped"] += 1
-                message = f"目标已存在同名项，已跳过：{name}"
-                stats["warnings"].append(message)
-                logger.warning("[%s] %s", src, message)
-                _add_item(items, name, is_dir, "skip", name, preview_limit)
-                continue
-            if conflict == "overwrite":
-                action = "overwrite"
-                stats["overwritten"] += 1
-                if not dry_run:
-                    _remove(dest)
-            else:  # rename
-                dest = _unique_name(tgt, name)
-                action = "rename"
-                target_name = dest.name
-                stats["renamed"] += 1
-
-        files, dirs = _count_entry(src_path, is_dir)
-
-        if not dry_run:
-            try:
-                # shutil.move 支持跨磁盘/分区（内部先复制再删除），目录层级原样保留
-                shutil.move(str(src_path), str(dest))
-            except OSError as exc:
-                reason = exc.strerror or str(exc)
-                stats["failures"].append({"name": name, "error": reason})
-                logger.error("[%s] 移动失败 %s -> %s：%s", src, src_path, dest, reason)
-                continue
-
-        stats["moved_entries"] += 1
-        stats["files"] += files
-        stats["dirs"] += dirs
+    def _record_item(name: str, is_dir: bool, action: str, target_name: str) -> None:
+        nonlocal total_items
+        total_items += 1
         _add_item(items, name, is_dir, action, target_name, preview_limit)
 
+    def _walk_dir(src_dir: Path, tgt_dir: Path, prefix: str) -> None:
+        try:
+            with os.scandir(src_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            reason = exc.strerror or str(exc)
+            label = prefix or str(src_dir)
+            stats["failures"].append({"name": label, "error": reason})
+            logger.error("[%s] 扫描目录失败 %s：%s", src, src_dir, reason)
+            return
+
+        for entry in entries:
+            name = entry.name
+            rel = _rel_label(prefix, name)
+            src_path = Path(entry.path)
+            is_dir = entry.is_dir(follow_symlinks=False)  # 软链接按“文件”处理，只移链接本身
+            dest = tgt_dir / name
+
+            on_disk = os.path.lexists(dest)
+            in_planned = dest in planned_dests
+            dest_exists = on_disk or in_planned
+            dest_is_dir = (
+                (dest.is_dir() and not dest.is_symlink()) if on_disk else planned_dests.get(dest, False)
+            )
+
+            # 同名目录始终递归合并，合并后留下的源空子目录不清理
+            if is_dir and dest_is_dir:
+                _walk_dir(src_path, dest, rel)
+                continue
+
+            action = "move"
+            target_rel = rel
+
+            if dest_exists:
+                if conflict == "skip":
+                    stats["skipped"] += 1
+                    if is_dir and not dest_is_dir:
+                        message = f"目标已存在同名非目录项，已跳过：{rel}"
+                    elif not is_dir and dest_is_dir:
+                        message = f"目标已存在同名目录，已跳过：{rel}"
+                    else:
+                        message = f"目标已存在同名项，已跳过：{rel}"
+                    stats["warnings"].append(message)
+                    logger.warning("[%s] %s", src, message)
+                    _record_item(rel, is_dir, "skip", rel)
+                    continue
+
+                if conflict == "overwrite":
+                    if not is_dir and dest_is_dir:
+                        reason = "目标已存在同名目录，无法用文件覆盖"
+                        stats["failures"].append({"name": rel, "error": reason})
+                        logger.error("[%s] 移动失败 %s -> %s：%s", src, src_path, dest, reason)
+                        continue
+                    action = "overwrite"
+                else:  # rename
+                    dest = _unique_name(tgt_dir, name, is_dir=is_dir, planned=planned_dests)
+                    action = "rename"
+                    target_rel = _rel_label(prefix, dest.name)
+
+            files, dirs = _count_entry(src_path, is_dir)
+
+            if not dry_run:
+                try:
+                    _execute_move(src_path, dest, is_dir=is_dir, overwrite=(action == "overwrite"))
+                except OSError as exc:
+                    reason = exc.strerror or str(exc)
+                    stats["failures"].append({"name": rel, "error": reason})
+                    logger.error("[%s] 移动失败 %s -> %s：%s", src, src_path, dest, reason)
+                    continue
+            else:
+                planned_dests[dest] = is_dir
+
+            if action == "overwrite":
+                stats["overwritten"] += 1
+            elif action == "rename":
+                stats["renamed"] += 1
+
+            stats["moved_entries"] += 1
+            stats["files"] += files
+            stats["dirs"] += dirs
+            _record_item(rel, is_dir, action, target_rel)
+
+    _walk_dir(src, tgt, "")
+
     stats["items"] = items
-    stats["items_truncated"] = processed > len(items)
+    stats["items_truncated"] = total_items > len(items)
 
     if dry_run:
         logger.info(

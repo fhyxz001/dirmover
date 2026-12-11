@@ -28,7 +28,7 @@
     <section class="overview" id="overview" aria-live="polite"></section>
     <section class="task-list" id="taskList" aria-live="polite"></section>
     <footer class="foot-note">
-      迁移语义：源目录下一级的全部内容（含隐藏文件）整体移动到目标目录，子目录内部结构不变。
+      迁移语义：源目录内容移动到目标目录；若目标已有同名文件夹则始终递归合并内部内容，按冲突策略处理同名文件，源侧留下的空子目录不清理。
     </footer>
   </main>
 

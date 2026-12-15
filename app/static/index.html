@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DirMover · 定时目录迁移</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232563eb'/><path d='M9 13h10l-3-3m3 9H9l3 3' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%2308796e'/><path d='M9 13h10l-3-3m3 9H9l3 3' stroke='white' stroke-width='2.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
@@ -15,21 +15,23 @@
       </div>
       <div class="brand-text">
         <h1>DirMover</h1>
-        <p>按计划把源目录的内容搬到目标目录</p>
+        <p>目录传输控制台</p>
       </div>
     </div>
     <div class="top-actions">
-      <button class="btn ghost" id="refreshBtn" title="刷新列表">刷新</button>
+      <button class="btn ghost" id="refreshBtn" title="刷新列表" aria-label="刷新列表"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 11a8 8 0 1 0-2 7M20 4v7h-7"/></svg></button>
       <button class="btn primary" id="addBtn">＋ 新增任务</button>
     </div>
   </header>
 
   <main>
     <section class="overview" id="overview" aria-live="polite"></section>
-    <section class="task-list" id="taskList" aria-live="polite"></section>
-    <footer class="foot-note">
-      迁移语义：源目录内容移动到目标目录；若目标已有同名文件夹则始终递归合并内部内容，按冲突策略处理同名文件，源侧留下的空子目录不清理。
-    </footer>
+    <div class="toolbar">
+      <h2>传输任务</h2>
+      <input type="search" id="search" placeholder="搜索任务或目录" aria-label="搜索任务或目录" />
+    </div>
+    <section class="task-list" id="taskList" aria-live="polite">正在加载任务…</section>
+    <footer class="foot-note">同名目录自动合并 · 试运行仅预览，不会修改文件</footer>
   </main>
 
   <!-- 新增 / 编辑弹窗 -->
@@ -55,6 +57,11 @@
             <input name="target" required placeholder="/mnt/archive" autocomplete="off" spellcheck="false" />
           </label>
         </div>
+
+        <label class="copy-option">
+          <input type="checkbox" name="copy_only" aria-describedby="modeHint" />
+          <span><strong>仅复制</strong><small id="modeHint" aria-live="polite"></small></span>
+        </label>
 
         <div class="field-grid">
           <label class="field">

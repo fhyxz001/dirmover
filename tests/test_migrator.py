@@ -307,3 +307,25 @@ def test_type_mismatch_dir_vs_existing_file(tmp_path):
             assert result["renamed"] == 1
             assert (tgt / "item").read_text(encoding="utf-8") == "OLD_FILE"
             assert (tgt / "item_1" / "in.txt").read_text(encoding="utf-8") == "IN"
+
+
+@pytest.mark.parametrize('policy', ['skip', 'overwrite', 'rename'])
+def test_copy_only_conflicts(tmp_path, policy):
+    src = make_source(tmp_path)
+    dst = tmp_path / 'dst'
+    (dst / 'sub' / 'deep').mkdir(parents=True)
+    existing = dst / 'sub' / 'deep' / 'b.txt'
+    existing.write_text('old')
+    result = migrate(str(src), str(dst), conflict=policy, copy_only=True)
+    assert not result['failures']
+    assert (src / 'sub' / 'deep' / 'b.txt').read_text() == 'B'
+    assert (src / '.hidden').read_text() == (dst / '.hidden').read_text() == 'H'
+    assert existing.read_text() == ('B' if policy == 'overwrite' else 'old')
+    if policy == 'rename':
+        assert existing.with_name('b_1.txt').read_text() == 'B'
+
+
+def test_copy_only_rejects_parent_destination(tmp_path):
+    src = make_source(tmp_path)
+    with pytest.raises(PathValidationError):
+        migrate(str(src), str(tmp_path), copy_only=True)

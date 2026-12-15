@@ -51,6 +51,7 @@ class TaskService:
         if not lock.acquire():
             raise TaskBusy("任务正在执行中，请稍后再试")
 
+        copy_only = task.get("copy_only", False)
         started = time.time()
         started_at = datetime.now().astimezone().isoformat(timespec="seconds")
         logger.info("开始执行[%s]任务「%s」（dry_run=%s）", trigger, task["name"], dry_run)
@@ -63,6 +64,7 @@ class TaskService:
                     task["target"],
                     conflict=task.get("conflict", "skip"),
                     dry_run=dry_run,
+                    copy_only=copy_only,
                 )
             except PathValidationError as exc:
                 result = _empty_result(dry_run)
@@ -77,6 +79,7 @@ class TaskService:
             run = {
                 "at": started_at,
                 "trigger": trigger,
+                "copy_only": copy_only,
                 "dry_run": dry_run,
                 "ok": error is None and not failures,
                 "duration_ms": duration_ms,
@@ -101,8 +104,8 @@ class TaskService:
                 logger.warning("任务「%s」部分失败：%d 项", task["name"], len(failures))
             else:
                 logger.info(
-                    "任务「%s」完成：移动 %s 项（%s 文件 / %s 目录），跳过 %s，耗时 %s ms",
-                    task["name"], run["moved_entries"], run["files"], run["dirs"],
+                    "任务「%s」完成：%s %s 项（%s 文件 / %s 目录），跳过 %s，耗时 %s ms",
+                    task["name"], "复制" if copy_only else "移动", run["moved_entries"], run["files"], run["dirs"],
                     run["skipped"], duration_ms,
                 )
             return run

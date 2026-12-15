@@ -95,6 +95,10 @@ function isToday(iso) {
 
 /* ---------------- 列表渲染 ---------------- */
 
+function operation(run) {
+  return run.copy_only ? "复制" : "移动";
+}
+
 function cardHtml(task) {
   const busy = state.busy.has(task.id);
   const last = task.last_run;
@@ -103,7 +107,7 @@ function cardHtml(task) {
     const badge = last.ok
       ? '<span class="badge ok">成功</span>'
       : '<span class="badge bad">失败</span>';
-    let counts = `移动 ${last.moved_entries} 项（${last.files} 文件）`;
+    let counts = `${operation(last)} ${last.moved_entries} 项（${last.files} 文件）`;
     if (last.skipped) counts += ` · 跳过 ${last.skipped}`;
     if (!last.ok && last.failures) counts += ` · ${last.failures} 项失败`;
     lastHtml = `${badge}<span title="${escapeHtml(fmtDate(last.at))}">${relTime(last.at)} · ${counts}</span>`;
@@ -115,13 +119,14 @@ function cardHtml(task) {
         <div class="card-head">
           <span class="dot ${task.enabled ? "on" : "off"}"></span>
           <h3 title="${escapeHtml(task.name)}">${escapeHtml(task.name)}</h3>
-          <span class="pill">${escapeHtml(task.cron)}</span>
+          <span class="mode ${task.copy_only ? "copy" : ""}">${task.copy_only ? "仅复制" : "移动"}</span>
+          <span class="pill" title="${escapeHtml(task.cron)}">${PRESETS.find(p => p.value === task.cron)?.label || escapeHtml(task.cron)}</span>
           <span class="pill ${task.enabled ? "ok" : ""}">${task.enabled ? "已启用" : "已禁用"}</span>
         </div>
         <div class="paths" title="${escapeHtml(task.source)} → ${escapeHtml(task.target)}">
-          <span class="path">${escapeHtml(task.source)}</span>
+          <span class="path"><b>源</b>${escapeHtml(task.source)}</span>
           <span class="arrow">→</span>
-          <span class="path dest">${escapeHtml(task.target)}</span>
+          <span class="path dest"><b>目标</b>${escapeHtml(task.target)}</span>
         </div>
         <div class="meta">
           <span>上次执行：${lastHtml}</span>
@@ -136,8 +141,8 @@ function cardHtml(task) {
         <button class="btn small primary" data-action="run" ${busy ? "disabled" : ""}>${busy ? "执行中…" : "立即执行"}</button>
         <button class="btn small ghost" data-action="dry" ${busy ? "disabled" : ""}>试运行</button>
         <button class="btn small ghost" data-action="history">记录</button>
-        <button class="btn small ghost" data-action="edit">编辑</button>
-        <button class="btn small danger" data-action="delete">删除</button>
+        <button class="btn small ghost" data-action="edit" ${busy ? "disabled" : ""}>编辑</button>
+        <button class="btn small danger" data-action="delete" ${busy ? "disabled" : ""}>删除</button>
       </div>
     </article>`;
 }
@@ -145,43 +150,50 @@ function cardHtml(task) {
 function render() {
   const overview = $("#overview");
   const total = state.tasks.length;
-  if (total) {
-    const enabled = state.tasks.filter((t) => t.enabled).length;
-    const today = state.tasks.filter((t) => t.last_run && isToday(t.last_run.at)).length;
-    const failed = state.tasks.filter((t) => t.last_run && !t.last_run.ok).length;
-    overview.innerHTML = `
-      <div class="stat">任务 <b>${total}</b></div>
-      <div class="stat">已启用 <b>${enabled}</b></div>
-      <div class="stat">今日执行 <b>${today}</b></div>
-      ${failed ? `<div class="stat">最近失败 <b>${failed}</b></div>` : ""}`;
-  } else {
-    overview.innerHTML = "";
-  }
+  const enabled = state.tasks.filter(t => t.enabled).length;
+  const today = state.tasks.filter(t => t.last_run && isToday(t.last_run.at)).length;
+  const failed = state.tasks.filter(t => t.last_run && !t.last_run.ok).length;
+  overview.innerHTML = `
+    <div class="stat">全部任务<b>${total}</b></div>
+    <div class="stat">已启用<b>${enabled}</b></div>
+    <div class="stat">今日已执行<b>${today}</b></div>
+    <div class="stat ${failed ? "alert" : ""}">上次失败<b>${failed}</b></div>`;
 
   const list = $("#taskList");
   if (!total) {
     list.innerHTML = `
       <div class="empty">
-        <h2>还没有迁移任务</h2>
-        <p>创建第一个任务，把源目录里的内容按 cron 计划搬到目标目录。</p>
+        <svg class="folders" viewBox="0 0 200 72" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 54V17h20l7 7h27v30Z M134 54V17h20l7 7h27v30Z" fill="var(--accent-weak)"/>
+          <path d="M12 54l5-23h54l-5 23Z M134 54l5-23h54l-5 23Z" fill="var(--panel)"/>
+          <path d="M81 38h40m-7-7 7 7-7 7" stroke-linecap="round"/>
+        </svg>
+        <h2>创建第一个传输任务</h2>
+        <p>选择源目录和目标目录，按计划移动文件，或仅复制并保留原件。</p>
         <button class="btn primary" data-action="add">＋ 新增任务</button>
       </div>`;
     return;
   }
-  list.innerHTML = state.tasks.map(cardHtml).join("");
+  const query = $("#search").value.trim().toLowerCase();
+  const matches = state.tasks.filter(task => [task.name, task.source, task.target]
+    .some(value => value.toLowerCase().includes(query)));
+  list.innerHTML = matches.map(cardHtml).join("") || '<div class="empty">未找到匹配的任务，请尝试其他名称或路径。</div>';
 }
 
 async function loadTasks(quiet = false) {
   if (state.loading) return;
   state.loading = true;
+  $("#refreshBtn").disabled = true;
   try {
     const data = await api("/api/tasks");
     state.tasks = data.tasks || [];
     render();
   } catch (err) {
+    if (!state.tasks.length) $("#taskList").textContent = "任务加载失败，请点击右上角刷新重试。";
     if (!quiet) toast(err.message, "error");
   } finally {
     state.loading = false;
+    $("#refreshBtn").disabled = false;
   }
 }
 
@@ -205,13 +217,13 @@ async function runTask(id, dryRun) {
       return;
     }
     if (dryRun) {
-      toast(`试运行完成：将移动 ${run.moved_entries} 项`, run.failures.length ? "warn" : "ok");
+      toast(`试运行完成：将${operation(run)} ${run.moved_entries} 项`, run.failures.length ? "warn" : "ok");
       openHistory(id);
       return;
     }
     if (run.ok) {
       const extra = run.skipped ? `，跳过 ${run.skipped}` : "";
-      toast(`「${task ? task.name : "任务"}」完成：移动 ${run.moved_entries} 项${extra}`, "ok");
+      toast(`「${task ? task.name : "任务"}」完成：${operation(run)} ${run.moved_entries} 项${extra}`, "ok");
     } else {
       toast(`「${task ? task.name : "任务"}」有 ${run.failures.length} 项失败`, "error");
       openHistory(id);
@@ -245,7 +257,7 @@ async function toggleTask(id, enabled) {
 async function deleteTask(id) {
   const task = state.tasks.find((t) => t.id === id);
   if (!task) return;
-  if (!window.confirm(`确定删除任务「${task.name}」？\n执行记录会一并删除，已迁移的文件不受影响。`)) return;
+  if (!window.confirm(`确定删除任务「${task.name}」？\n执行记录会一并删除，已有文件不受影响。`)) return;
   state.busy.add(id);
   render();
   try {
@@ -269,17 +281,24 @@ const presetSelect = $("#presetSelect");
 
 function openModal(modal) {
   modal.hidden = false;
-  const focusable = modal.querySelector("input, select, button");
+  $("header").inert = true;
+  $("main").inert = true;
+  const focusable = modal.querySelector("input") || modal.querySelector("button");
   if (focusable) setTimeout(() => focusable.focus(), 40);
 }
 
 function closeModal(modal) {
   modal.hidden = true;
+  $("header").inert = false;
+  $("main").inert = false;
 }
 
 function updateConflictHint() {
   const value = form.elements.conflict.value;
-  $("#conflictHint").textContent = CONFLICT_HINTS[value] || "";
+  const copy = form.elements.copy_only.checked;
+  $("#modeHint").textContent = copy ? "保留源目录中的文件和子目录。" : "当前为移动模式，成功传输的文件将从源目录移除。";
+  $("#conflictHint").textContent = CONFLICT_HINTS[value] +
+    (copy && value === "rename" ? " 定时执行时，每次遇到同名文件都会创建新副本。" : "");
 }
 
 function syncPresetFromCron() {
@@ -310,6 +329,7 @@ function openEdit(id) {
   form.elements.cron.value = task.cron;
   form.elements.conflict.value = task.conflict;
   form.elements.enabled.checked = task.enabled;
+  form.elements.copy_only.checked = !!task.copy_only;
   syncPresetFromCron();
   updateConflictHint();
   openModal(taskModal);
@@ -326,6 +346,7 @@ async function submitForm(event) {
     cron: form.elements.cron.value.trim(),
     conflict: form.elements.conflict.value,
     enabled: form.elements.enabled.checked,
+    copy_only: form.elements.copy_only.checked,
   };
   if (!payload.name || !payload.source || !payload.target || !payload.cron) {
     toast("请把表单填写完整", "warn");
@@ -369,7 +390,7 @@ function runHtml(run) {
       ? '<span class="badge ok">成功</span>'
       : '<span class="badge bad">失败</span>';
   const trigger = run.trigger === "schedule" ? "定时" : "手动";
-  const parts = [`移动 ${run.moved_entries} 项`];
+  const parts = [`${run.dry_run ? "将" : ""}${operation(run)} ${run.moved_entries} 项`];
   if (run.files || run.dirs) parts.push(`${run.files} 文件 / ${run.dirs} 目录`);
   if (run.skipped) parts.push(`跳过 ${run.skipped}`);
   if (run.overwritten) parts.push(`覆盖 ${run.overwritten}`);
@@ -383,7 +404,7 @@ function runHtml(run) {
     ? `<details><summary>跳过 / 警告 ${run.warnings.length} 条</summary><ul>${run.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></details>`
     : "";
   const items = run.dry_run && (run.items || []).length
-    ? `<details><summary>将移动的条目 ${run.items.length}${run.items_truncated ? "+" : ""}</summary><ul>${run.items
+    ? `<details><summary>预览条目 ${run.items.length}${run.items_truncated ? "+" : ""}</summary><ul>${run.items
         .map((item) => `<li>${escapeHtml(item.type)} <code>${escapeHtml(item.name)}</code>${itemActionText(item)}</li>`)
         .join("")}</ul></details>`
     : "";
@@ -446,6 +467,8 @@ function init() {
     if (presetSelect.value) form.elements.cron.value = presetSelect.value;
   });
   form.elements.cron.addEventListener("input", syncPresetFromCron);
+  $("#search").addEventListener("input", render);
+  form.elements.copy_only.addEventListener("change", updateConflictHint);
   form.elements.conflict.addEventListener("change", updateConflictHint);
   form.addEventListener("submit", submitForm);
 

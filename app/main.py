@@ -67,6 +67,7 @@ class TaskPayload(BaseModel):
     cron: str = "*/5 * * * *"
     conflict: Literal["skip", "overwrite", "rename"] = "skip"
     enabled: bool = True
+    copy_only: bool = False
 
 
 class TogglePayload(BaseModel):
@@ -89,7 +90,7 @@ def _clean_payload(payload: TaskPayload) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        source, target = validate_paths(payload.source, payload.target)
+        source, target = validate_paths(payload.source, payload.target, copy_only=payload.copy_only)
     except PathValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -100,6 +101,7 @@ def _clean_payload(payload: TaskPayload) -> dict:
         "cron": cron,
         "conflict": payload.conflict,
         "enabled": payload.enabled,
+        "copy_only": payload.copy_only,
     }
 
 
@@ -127,8 +129,12 @@ def create_task(payload: TaskPayload):
 
 @app.put("/api/tasks/{task_id}")
 def update_task(task_id: str, payload: TaskPayload):
-    if store.get_task(task_id) is None:
+    current = store.get_task(task_id)
+    if current is None:
         raise HTTPException(status_code=404, detail="任务不存在")
+    # 旧客户端未提交模式时，不应把已有复制任务切回移动。
+    if "copy_only" not in payload.model_fields_set:
+        payload.copy_only = current["copy_only"]
     data = _clean_payload(payload)
     task = store.update_task(task_id, **data)
     if task is None:

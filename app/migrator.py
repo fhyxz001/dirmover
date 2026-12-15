@@ -1,7 +1,7 @@
-"""迁移核心：把源目录的内容移动到目标目录，同名子目录自动递归合并。
+"""迁移核心：把源目录的内容移动或复制到目标目录，同名子目录自动递归合并。
 
 语义说明：
-- 目标不存在同名目录时，直接把源条目/子目录移动过去；
+- 目标不存在同名目录时，按任务模式移动或复制整个条目；
 - 目标已存在同名目录时，递归进入合并内部文件与子目录，源侧合并后留下的空子目录不清理；
 - 隐藏文件（.xxx）同样会被处理，软链接按文件处理（只移动链接本身，不跟随）；
 - 冲突策略（skip / overwrite / rename）作用于同名文件或文件与目录类型冲突。
@@ -36,7 +36,7 @@ def _resolved(path: Path) -> Path:
     return Path(os.path.realpath(str(path)))
 
 
-def validate_paths(source: str, target: str) -> tuple[Path, Path]:
+def validate_paths(source: str, target: str, *, copy_only: bool = False) -> tuple[Path, Path]:
     """校验源/目标路径，返回解析后的绝对路径。"""
     if not str(source).strip():
         raise PathValidationError("源目录不能为空")
@@ -67,6 +67,8 @@ def validate_paths(source: str, target: str) -> tuple[Path, Path]:
     if src in tgt.parents:
         # 例如 src=/data/inbox，tgt=/data/inbox/archive，会导致无限递归
         raise PathValidationError(f"目标目录不能位于源目录内部：{tgt}")
+    if copy_only and tgt in src.parents:
+        raise PathValidationError("仅复制时目标目录不能是源目录的上级目录，以免覆盖源文件")
     return src, tgt
 
 
@@ -121,7 +123,12 @@ def _move_file_overwrite(src_path: Path, dest: Path) -> None:
                 return
             raise
 
-    # 跨文件系统：先在目标同目录创建临时项再原子替换，避免复制中断导致目标丢失
+    _copy_file_atomic(src_path, dest)
+    src_path.unlink()
+
+
+def _copy_file_atomic(src_path: Path, dest: Path) -> None:
+    # 在目标目录暂存，避免复制中断时留下残缺文件或写穿目标链接。
     fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
     os.close(fd)
     tmp_path = Path(tmp_name)
@@ -132,10 +139,22 @@ def _move_file_overwrite(src_path: Path, dest: Path) -> None:
         else:
             shutil.copy2(str(src_path), str(tmp_path))
         os.replace(tmp_path, dest)
-        src_path.unlink()
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _execute_copy(src_path: Path, dest: Path, is_dir: bool, overwrite: bool) -> None:
+    if not is_dir:
+        _copy_file_atomic(src_path, dest)
+        return
+    # 先复制完整目录，再发布；失败后重试不会跳过半成品。
+    with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
+        tree = Path(staging) / "tree"
+        shutil.copytree(src_path, tree, symlinks=True)
+        if overwrite:  # 同名目录已由上层合并，此处仅替换目标非目录项
+            dest.unlink(missing_ok=True)
+        os.replace(tree, dest)
 
 
 def _execute_move(src_path: Path, dest: Path, is_dir: bool, overwrite: bool) -> None:
@@ -170,12 +189,15 @@ def migrate(
     conflict: str = "skip",
     dry_run: bool = False,
     preview_limit: int = PREVIEW_LIMIT,
+    copy_only: bool = False,
 ) -> dict:
     """执行一次迁移（或试运行），返回统计结果，不抛移动异常（逐项记录失败）。"""
     if conflict not in CONFLICTS:
         raise ValueError(f"未知的冲突策略：{conflict}")
 
-    src, tgt = validate_paths(source, target)
+    src, tgt = validate_paths(source, target, copy_only=copy_only)
+    execute = _execute_copy if copy_only else _execute_move
+    verb = "复制" if copy_only else "移动"
 
     # 试运行不创建目标目录，避免“只看一眼”也改动文件系统
     if not dry_run:
@@ -183,9 +205,10 @@ def migrate(
 
     stats: dict = {
         "dry_run": dry_run,
+        "copy_only": copy_only,
         "source": str(src),
         "target": str(tgt),
-        "moved_entries": 0,  # 实际移动的条目数（文件 + 新增目录）
+        "moved_entries": 0,  # 传输条目数，保留旧字段名（文件 + 新增目录）
         "files": 0,  # 递归文件数
         "dirs": 0,  # 递归目录数
         "skipped": 0,
@@ -234,7 +257,7 @@ def migrate(
                 _walk_dir(src_path, dest, rel)
                 continue
 
-            action = "move"
+            action = "copy" if copy_only else "move"
             target_rel = rel
 
             if dest_exists:
@@ -255,7 +278,7 @@ def migrate(
                     if not is_dir and dest_is_dir:
                         reason = "目标已存在同名目录，无法用文件覆盖"
                         stats["failures"].append({"name": rel, "error": reason})
-                        logger.error("[%s] 移动失败 %s -> %s：%s", src, src_path, dest, reason)
+                        logger.error("[%s] %s失败 %s -> %s：%s", src, verb, src_path, dest, reason)
                         continue
                     action = "overwrite"
                 else:  # rename
@@ -267,11 +290,11 @@ def migrate(
 
             if not dry_run:
                 try:
-                    _execute_move(src_path, dest, is_dir=is_dir, overwrite=(action == "overwrite"))
+                    execute(src_path, dest, is_dir=is_dir, overwrite=(action == "overwrite"))
                 except OSError as exc:
                     reason = exc.strerror or str(exc)
                     stats["failures"].append({"name": rel, "error": reason})
-                    logger.error("[%s] 移动失败 %s -> %s：%s", src, src_path, dest, reason)
+                    logger.error("[%s] %s失败 %s -> %s：%s", src, verb, src_path, dest, reason)
                     continue
             else:
                 planned_dests[dest] = is_dir
@@ -293,14 +316,14 @@ def migrate(
 
     if dry_run:
         logger.info(
-            "[试运行] %s -> %s：将移动 %s 项（%s 文件 / %s 目录），跳过 %s，覆盖 %s，重命名 %s",
-            src, tgt, stats["moved_entries"], stats["files"], stats["dirs"],
+            "[试运行] %s -> %s：将%s %s 项（%s 文件 / %s 目录），跳过 %s，覆盖 %s，重命名 %s",
+            src, tgt, verb, stats["moved_entries"], stats["files"], stats["dirs"],
             stats["skipped"], stats["overwritten"], stats["renamed"],
         )
     else:
         logger.info(
-            "%s -> %s：移动 %s 项（%s 文件 / %s 目录），跳过 %s，覆盖 %s，重命名 %s，失败 %s",
-            src, tgt, stats["moved_entries"], stats["files"], stats["dirs"],
+            "%s -> %s：%s %s 项（%s 文件 / %s 目录），跳过 %s，覆盖 %s，重命名 %s，失败 %s",
+            src, tgt, verb, stats["moved_entries"], stats["files"], stats["dirs"],
             stats["skipped"], stats["overwritten"], stats["renamed"], len(stats["failures"]),
         )
     return stats

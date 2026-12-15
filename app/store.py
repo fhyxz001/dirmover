@@ -13,7 +13,7 @@ from pathlib import Path
 
 logger = logging.getLogger("dirmover.store")
 
-TASK_FIELDS = ("name", "source", "target", "cron", "conflict", "enabled")
+TASK_FIELDS = ("name", "source", "target", "cron", "conflict", "enabled", "copy_only")
 
 
 def _now() -> str:
@@ -68,6 +68,7 @@ class Store:
             task.setdefault("last_run", None)
             task.setdefault("updated_at", task.get("created_at"))
             task.setdefault("enabled", True)
+            task.setdefault("copy_only", False)
 
     # ---------------- 任务 ----------------
 
@@ -82,7 +83,8 @@ class Store:
             task = self._tasks.get(task_id)
             return dict(task) if task else None
 
-    def add_task(self, *, name: str, source: str, target: str, cron: str, conflict: str, enabled: bool = True) -> dict:
+    def add_task(self, *, name: str, source: str, target: str, cron: str, conflict: str,
+                 enabled: bool = True, copy_only: bool = False) -> dict:
         now = _now()
         task = {
             "id": uuid.uuid4().hex[:12],
@@ -92,6 +94,7 @@ class Store:
             "cron": cron,
             "conflict": conflict,
             "enabled": bool(enabled),
+            "copy_only": copy_only,
             "created_at": now,
             "updated_at": now,
             "last_run": None,
@@ -141,6 +144,7 @@ class Store:
                     "at": run["at"],
                     "ok": run["ok"],
                     "trigger": run.get("trigger"),
+                    "copy_only": run.get("copy_only", False),
                     "moved_entries": run["moved_entries"],
                     "files": run["files"],
                     "dirs": run["dirs"],

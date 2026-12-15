@@ -200,3 +200,21 @@ def test_index_page_served(client):
     res = client.get("/")
     assert res.status_code == 200
     assert "DirMover" in res.text
+
+
+def test_copy_only_task(client, dirs):
+    src, dst = dirs
+    task = client.post('/api/tasks', json=payload(src, dst, copy_only=True)).json()
+    assert task['copy_only'] is True
+    url = '/api/tasks/' + task['id']
+    preview = client.post(url + '/run', json={'dry_run': True}).json()['run']
+    assert preview['copy_only'] and not dst.exists()
+    assert {i['action'] for i in preview['items']} == {'copy'}
+    for skipped in (0, 2):
+        run = client.post(url + '/run', json={}).json()['run']
+        assert run['ok'] and run['skipped'] == skipped
+        for name in ('one.txt', 'folder/two.txt'):
+            assert (src / name).read_bytes() == (dst / name).read_bytes()
+    assert client.put(url, json=payload(src, dst)).json()['copy_only'] is True
+    edited = client.put(url, json=payload(src, dst, copy_only=False)).json()
+    assert not edited['copy_only'] and edited['last_run']['copy_only']
